@@ -1,0 +1,39 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+.env
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+
+# Jupyter
+.ipynb_checkpoints/
+*.ipynb_checkpoints
+
+# Data & generated checkpoints (never commit large datasets or HF weights)
+train.bin
+*.bin
+*.pt
+*.safetensors
+moe_tokenizer/
+sft_tokenizer/
+sft_tokenized/
+slm-250m-moe-csa2-base/
+slm-250m-moe-csa2-instruct/
+
+# Editor / OS
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+*.swp
+
+# Local Kaggle credentials (never commit secrets)
+kaggle.json
+credentials.json
