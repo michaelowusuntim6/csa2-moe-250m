@@ -36,11 +36,12 @@ from config_csa2 import (
     HIDDEN_SIZE, INTERMEDIATE_SIZE, SHARED_EXPERT_INTERMEDIATE,
     NUM_ROUTED_EXPERTS, NUM_EXPERTS_PER_TOK, SWA_WINDOW, INDEXER_TOPK, INDEXER_HEADS,
     INDEXER_HEAD_DIM, CSA_MODES, AUX_LOSS_ALPHA, ROPE_THETA, RMS_NORM_EPS,
-    SFT_MAX_EXAMPLES, SFT_MAX_STEPS,
+    SFT_MAX_EXAMPLES, SFT_MAX_STEPS, BENCHMARK_GENERATE,
 )
 from memory_regulator import compute_safe_batch
 from moe_model import CSAMoEConfig, CSAMoEForCausalLM
 from spec_decode import speculative_generate
+from benchmark_generate import benchmark_generate
 
 # ---- SFT-specific settings (all editable here) ------------------------------
 SFT_DATASET_FILES = ["sft_t2t_mini.jsonl", "dpo.jsonl"]
@@ -264,7 +265,7 @@ except Exception:
         "tie_word_embeddings", "aux_loss_alpha", "initializer_range",
         "bos_token_id", "eos_token_id", "pad_token_id",
         "spec_decoding_enabled", "num_medusa_heads", "medusa_hidden",
-        "medusa_loss_weight", "kv_cache_dtype",
+        "medusa_loss_weight", "kv_cache_dtype", "use_w13_fusion",
     }
     cfg_kwargs = {k: v for k, v in cfg_dict.items() if k in known}
     config = CSAMoEConfig(**cfg_kwargs)
@@ -407,7 +408,7 @@ scheduler = get_cosine_schedule_with_warmup(optimizer, warmup_steps, total_steps
 
 major, _ = torch.cuda.get_device_capability(local_rank)
 dtype = torch.bfloat16 if major >= 8 else torch.float16
-scaler = torch.amp.GradScaler("cuda", enabled=(dtype == torch.float16))
+scaler = torch.amp.GradScaler("cuda", init_scale=(2**12 if getattr(config, "use_w13_fusion", False) else 65536), enabled=(dtype == torch.float16))
 log(f"dtype={dtype} | GradScaler enabled={dtype == torch.float16}")
 
 # ==============================================================================
@@ -448,10 +449,17 @@ for epoch in range(EPOCHS):
             with torch.amp.autocast(device_type="cuda", dtype=dtype):
                 outputs = model(**batch)
                 loss = outputs.loss / GRAD_ACCUM
-            scaler.scale(loss).backward()
+            # A single non-finite batch (e.g. all-masked CE or fp16 overflow)
+            # must not poison gradients or the epoch loss accumulator. Decide
+            # collectively so DDP ranks never diverge on a skipped backward.
+            finite = torch.tensor(int(torch.isfinite(loss).item()), device=device)
+            dist.all_reduce(finite, op=dist.ReduceOp.MIN)
+            if finite.item():
+                scaler.scale(loss).backward()
 
-        epoch_sum += outputs.loss.detach()
-        epoch_count += 1
+        if torch.isfinite(outputs.loss.detach()):
+            epoch_sum += outputs.loss.detach()
+            epoch_count += 1
 
         if is_accum_boundary:
             scaler.unscale_(optimizer)
@@ -506,6 +514,8 @@ if is_main:
                 eos_token_id=tokenizer.eos_token_id,
             )
     log(f"Sanity generation: {tokenizer.decode(generated[0], skip_special_tokens=True)[:200]!r}")
+    if BENCHMARK_GENERATE:
+        benchmark_generate(raw_model, tokenizer, TEST_PROMPTS[0][1], max_new_tokens=8)
     raw_model.train()
 
 # ==============================================================================

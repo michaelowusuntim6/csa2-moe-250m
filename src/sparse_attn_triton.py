@@ -437,6 +437,7 @@ class _CSA2AttnFn(torch.autograd.Function):
         return dq_out, dk_out, dv_out, None, None, None, None, None
 
 
+@torch.compiler.disable  # keep the fused Triton kernel eager (inductor mis-types SCALE)
 def triton_sparse_attention(q, k, v, scale, sel_len=0, causal=True, window=None, padding_mask=None):
     """Fused flash-style attention with full autograd (or SDPA fallback)."""
     if not _TRITON_OK or not ENABLE_TRITON or q.device.type != "cuda":

@@ -142,4 +142,42 @@ def verify_optimisations(device, dtype=torch.float16):
         fused_ops.ENABLED = False
         msgs.append(f"fusedRMSNorm=False ({type(e).__name__}: {str(e)[:90]})")
 
+    # ---- 5. Opt-in w13 gate+up fusion (auto-disable if slower/non-finite) ----
+    try:
+        from config_csa2 import USE_W13_FUSION
+        if not USE_W13_FUSION:
+            csa2_layers.ENABLE_W13 = False
+            msgs.append("w13Fusion=False (default v30 w1/w2)")
+        else:
+            mb_v30 = MoEBlock(256, 60, 1, 264, 96, use_w13=False).to(device=device, dtype=dtype)
+            mb_w13 = MoEBlock(256, 60, 1, 264, 96, use_w13=True).to(device=device, dtype=dtype)
+            csa2_layers.ENABLE_W13 = True
+            x0 = torch.randn(1024, 256, device=device, dtype=dtype)
+            lg = torch.randn(1024, 60, device=device, dtype=dtype)
+            tp, ti = torch.topk(F.softmax(lg, -1), 1, -1)
+            fi, fw, tok = ti.reshape(-1), tp.reshape(-1), torch.arange(1024, device=device)
+            scaler = torch.amp.GradScaler("cuda", init_scale=2**12, enabled=(dtype == torch.float16))
+
+            def _bench_moe(mb):
+                def run():
+                    mb.zero_grad(set_to_none=True)
+                    x = x0.clone().requires_grad_(True)
+                    y = mb._forward_grouped(x, fi, fw, tok)
+                    scaler.scale(y.sum()).backward()
+                    scaler.unscale_(torch.optim.SGD(mb.parameters(), lr=0.01))
+                    return y.detach(), all(torch.isfinite(p.grad).all().item()
+                                           for p in mb.parameters() if p.grad is not None)
+                return run
+
+            r_v30 = _time_fn(_bench_moe(mb_v30))
+            r_w13 = _time_fn(_bench_moe(mb_w13))
+            y_w13, finite_w13 = _bench_moe(mb_w13)()
+            csa2_layers.ENABLE_W13 = bool(finite_w13) and r_w13 < r_v30 * 0.98
+            msgs.append(f"w13Fusion={csa2_layers.ENABLE_W13} ({r_w13*1e3:.1f}ms vs {r_v30*1e3:.1f}ms, finite={finite_w13})")
+            del mb_v30, mb_w13, x0, lg
+            torch.cuda.empty_cache()
+    except Exception as e:
+        csa2_layers.ENABLE_W13 = False
+        msgs.append(f"w13Fusion=False ({type(e).__name__}: {str(e)[:90]})")
+
     return " | ".join(msgs)

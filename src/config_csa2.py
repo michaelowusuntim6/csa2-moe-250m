@@ -69,7 +69,7 @@ INFERENCE_MAX_POSITION_EMBEDDINGS = 8192
 
 # ---- KV cache precision ------------------------------------------------------
 KV_CACHE_DTYPE = "int8"               # "int8" or "fp16"
-INT8_KV_PER_CHANNEL = True            # per-head-dim scale for keys, per-token for values
+INT8_KV_PER_CHANNEL = False           # actual: per-token scale (amax(dim=-1)) for K and V
 
 # ---- Optimizer / memory ------------------------------------------------------
 USE_8BIT_ADAMW = True
@@ -93,6 +93,8 @@ PIN_MEMORY = True
 
 # ---- Speculative decoding (next turn) ----------------------------------------
 SPEC_DECODING_ENABLED = True           # Medusa heads + speculative decoding enabled
+USE_W13_FUSION = False                  # opt-in: fused gate+up (startup-verified; default v30)
+BENCHMARK_GENERATE = True               # measure gen tok/s + Medusa acceptance after SFT
 # Startup benchmarks verify + time the custom Triton kernels (sparse attention,
 # grouped MoE GEMM, fused RMSNorm) and fall back automatically on any regression.
 USE_TRITON_ATTN = True

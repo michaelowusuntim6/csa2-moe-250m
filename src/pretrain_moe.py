@@ -29,6 +29,7 @@ from config_csa2 import (
     INITIALIZER_RANGE_BASE, ENABLE_INFERENCE_ROPE_SCALING, INFERENCE_ROPE_PARAMETERS,
     INFERENCE_MAX_POSITION_EMBEDDINGS, KV_CACHE_DTYPE, INT8_KV_PER_CHANNEL,
     USE_8BIT_ADAMW, USE_GRADIENT_CHECKPOINTING, CHECKPOINT_EVERY_N_LAYERS, GRAD_ACCUM, PER_GPU_BATCH_SIZE,
+    USE_W13_FUSION,
     MAX_STEPS, LR, WARMUP_STEPS, MIN_LR, WEIGHT_DECAY, BETAS, GRAD_CLIP,
     AUTO_BATCH_FROM_VRAM, VRAM_TARGET_FRACTION, CUDA_GRAPH_RESERVE_BYTES,
     MAX_PER_GPU_BATCH_SIZE, PIN_MEMORY, USE_TORCH_COMPILE, COMPILE_MODE,
@@ -174,6 +175,7 @@ config = CSAMoEConfig(
     medusa_hidden=MEDUSA_HIDDEN,
     medusa_loss_weight=MEDUSA_LOSS_WEIGHT,
     kv_cache_dtype=KV_CACHE_DTYPE,
+    use_w13_fusion=USE_W13_FUSION,
     initializer_range=initializer_range,
     bos_token_id=tokenizer.bos_token_id or tokenizer.eos_token_id,
     eos_token_id=eos_id,
@@ -272,7 +274,7 @@ else:
 # ==============================================================================
 major, _ = torch.cuda.get_device_capability(local_rank)
 dtype = torch.bfloat16 if major >= 8 else torch.float16
-scaler = torch.amp.GradScaler("cuda", enabled=(dtype == torch.float16))
+scaler = torch.amp.GradScaler("cuda", init_scale=(2**12 if USE_W13_FUSION else 65536), enabled=(dtype == torch.float16))
 log(f"dtype={dtype} | GradScaler enabled={dtype == torch.float16}")
 
 # ==============================================================================

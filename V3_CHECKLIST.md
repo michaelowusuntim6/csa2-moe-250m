@@ -56,3 +56,91 @@ Both `-smoke` repos verified safetensors-only and deleted.
 
 ## Revert to best state (`git checkout 47bbd73`)
 Reverted `src/`, `tools/`, and `V3` notebook to the fastest verified full-run state (v30: **26,107 tok/s** at seq 2048, b=6, peak 12.10 GB, `USE_TRITON_ATTN=True`, grouped MoE + fused RMSNorm, full-run defaults, no smoke settings). V1/V2 notebooks and this checklist are preserved.
+
+## Post-v30 fixes and verification (v46–v55, final state)
+
+### 1. Medusa post-norm hidden-state fix (`src/spec_decode.py`)
+Medusa heads are trained in `CSAMoEForCausalLM.forward` on `hidden_states` **after**
+`self.norm(hidden_states)`, so `speculative_generate()` previously used the
+pre-norm `out.hidden_states[-2][:, -1, :]` by mistake. It now uses
+`out.hidden_states[-1][:, -1, :]` in both the full-recompute path and the
+persistent-cache path. Local tiny-model check:
+`torch.allclose(hidden_states[-1], model.norm(hidden_states[-2]), atol=1e-6)` and
+`max |medusa_logits_postnorm - medusa_logits_head| == 0.0`.
+
+### 2. Config / memory / docs mismatches
+- `INT8_KV_PER_CHANNEL=False` (matches actual `amax(dim=-1)` per-token INT8 scales
+  for both K and V in `csa2_layers.py`; the old `True` comment was wrong).
+- `memory_regulator.py`, `README.md`, and V1/V2/V3 markdown now agree on
+  `4 × (64+64) = 512 B/token/layer` → **2,048 B/token** INT8 over the 4 `full`
+  layers (4,096 B/token FP16), plus ~128 B/token fp32 scales; no separate indexer K cache.
+- `requirements.txt`: `torch>=2.6,<=2.16`, `tokenizers>=0.23,<0.24` (matching Kaggle's
+  Python 3.13 / torch 2.x stack).
+- `USE_W13_FUSION=False` (default v30), `BENCHMARK_GENERATE=True`.
+- **Training budgets unchanged**: `MAX_STEPS=20000`, `SFT_MAX_EXAMPLES=20000`,
+  `SFT_MAX_STEPS=1000`, `LR=6e-4`, `PER_GPU_BATCH_SIZE=6`,
+  `AUTO_BATCH_FROM_VRAM=True`, all model dims and expert counts identical to v30.
+
+### 3. Persistent CSA2 decode cache — implemented, then reverted
+A `CSAKVState` / `decode_step` API was implemented in `src/csa2_layers.py` and
+`src/moe_model.py`: 4 `full` layers (2, 7, 12, 17) quantized and wrote per-head
+INT8 K/V plus lightning-indexer K into the persistent state; 16 `reuse` layers
+read selected prefix K/V and their local causal chunk; SWA layers 0–1 stayed local.
+`speculative_generate()` prefilled once, verified drafts on a cloned state, and
+committed only accepted tokens. **It was reverted** because every variant
+(including SDPA-only decode and `@torch.compiler.disable` isolation) destabilized
+sm75 training: `triton.compiler.errors.CompilationError` (`m_i` fp32 → fp64),
+`cudaErrorIllegalInstruction` / illegal memory access in backward, and `gnorm=nan`.
+`src/csa2_layers.py`, `src/moe_model.py`, and `src/sparse_attn_triton.py` are back
+to the exact v30 kernel/state implementation, plus one `@torch.compiler.disable`
+on `triton_sparse_attention` to keep inductor from mis-typing runtime `SCALE`.
+`src/spec_decode.py` keeps the cache-aware signature; when the model has no
+`decode_step`, it falls back to full recomputation (`use_cache=False`).
+
+### 4. Optimizations tried and reverted / kept
+- **w13 gate+up fusion** (`USE_W13_FUSION=True`): reverted — non-finite grads and
+  GradScaler skips on sm75. Startup check in `src/opt_verify.py` still benchmarks
+  it and auto-disables on any error or regression.
+- **Triton tile autotuning**: wider tiles `(64,64,4,2)` etc. hit
+  `cudaErrorIllegalInstruction` in sm75 backward. Pinned to proven `(64,32,2,7)`
+  on `(7,5)`; `@torch.compiler.disable` on `triton_sparse_attention` fixed the
+  inductor fp64 assertion.
+- **Fused CE**: kept implemented but disabled (6.6 ms vs 3.9 ms on T4).
+- **Kept**: grouped MoE GEMM (3.1–3.3 ms vs 12.9–13.1 ms), fused RMSNorm
+  (0.81–0.95 ms vs 0.84–1.01 ms), custom Triton sparse attention (2 ms vs 5 ms).
+
+### 5. Local tiny CPU test (vocab 64, hidden 32, 3 layers, 4 experts, seq 16)
+```
+v30 train loss 5.0137 finite True post-norm medusa feature OK
+tied True {'lm_head.weight': 'embed_tokens.weight'}
+generate (cache requested, full-recompute fallback) (1, 10)
+[gen benchmark] max_new_tokens=4 | no_cache=71.9 tok/s (56ms) |
+  persistent_CSA2=70.3 tok/s (57ms) | speedup=0.98x |
+  Medusa acceptance=0.0% (0/0 drafts) | new_tokens=4
+ALL LOCAL CHECKS PASSED
+```
+Byte-audit assertions on the `INT8KVCache` (512 B/token/layer → 2,048 B/token)
+and tied dict `{"lm_head.weight": "embed_tokens.weight"}` passed.
+
+### 6. Kaggle full run (v54 / latest completed output) and remaining fixes
+The accidental full 20,000-step pretrain completed cleanly:
+**33,843 tok/s** (vs 26,107 tok/s v30 baseline, +29.6%), finite loss
+11.3797 → 11.3827, **peak VRAM 11.48 GB / 15.64 GB**, safetensors-only push to
+`michaelowusuntim6/slm-250m-moe-csa2-base`. It exposed two defects in the new
+generation-bench wiring:
+- `NameError: BENCHMARK_GENERATE is not defined` in `sft_moe.py` → fixed by
+  importing `BENCHMARK_GENERATE` from `config_csa2`.
+- SFT `Epoch 1/1 | ... | loss nan` for every log line after a single bad batch
+  poisoned the `epoch_sum` accumulator permanently → fixed with a collective
+  finite-loss check in the SFT loop (non-finite batches skip backward and are
+  excluded from the epoch average, so DDP ranks cannot diverge).
+
+Both fixes are locally syntax/compile-verified. A Kaggle smoke of the fixes could
+not be pushed because the **weekly Kaggle GPU quota (30.00 h) was reached** by the
+full run; `[gen benchmark]` GPU numbers and SFT finite-loss confirmation remain
+pending the next quota window. The committed
+`ced_csa2_moe_300m_a15m_V3.ipynb` has **no** `V3_SMOKE=1` prefixes (full-run
+defaults); `V3_SMOKE=1` was used only in the private Kaggle smoke copy.
+Hugging Face audit: `michaelowusuntim6/slm-250m-moe-csa2-base` contains
+`model.safetensors` + tokenizer files only (no `.pt`/`.bin`), and no `*-smoke`
+repos remain.

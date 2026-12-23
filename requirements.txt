@@ -1,9 +1,9 @@
 # Core training stack (Python 3.11+; Kaggle T4x2 uses Python 3.13)
-torch>=2.6,<2.17
+torch>=2.6,<=2.16
 numpy>=1.24
 transformers>=5.0,<6.0
 datasets>=2.18
-tokenizers>=0.20
+tokenizers>=0.23,<0.24
 huggingface_hub>=2.4,<3.0
 accelerate>=1.0
 bitsandbytes>=0.44
