@@ -58,31 +58,66 @@ Startup verification checks every custom kernel against exact PyTorch references
 and falls back automatically on any mismatch or slowdown. CUDA graphs stay off
 while the custom Triton backend is active on sm75.
 
-## Repository layout
+## Repository structure
 
-- `ced_csa2_moe_300m_a15m_V3.ipynb` — **current full-run notebook** (run cells top-to-bottom)
-- `ced_csa2_moe_300m_a15m_V2.ipynb`, `..._v1.ipynb` — earlier snapshots
-- `src/` — Python sources mirrored into the notebook's `%%writefile` cells:
-  `config_csa2.py`, `memory_regulator.py`, `sparse_attn_triton.py`,
-  `moe_grouped_gemm.py`, `fused_ce.py`, `fused_ops.py`, `csa2_layers.py`,
-  `moe_model.py`, `opt_verify.py`, `pretrain_moe.py`, `sft_moe.py`, `spec_decode.py`
-- `tools/sync_notebook.py` — regenerates V3's `%%writefile` cells from `src/`
-- `V3_CHECKLIST.md` — numbered optimisation checklist and measured results
-- `requirements.txt`, `LICENSE`
+```text
+.
+├── README.md                                # overview, credentials setup, performance, license
+├── LICENSE                                  # Apache License 2.0 (full text)
+├── requirements.txt                         # Python dependencies for training
+├── .gitignore                               # ignores data, checkpoints, tokens, caches
+├── V3_CHECKLIST.md                          # numbered optimisation checklist + measured tok/s
+├── ced_csa2_moe_300m_a15m_V3.ipynb          # CURRENT full-run notebook (start here)
+├── ced_csa2_moe_300m_a15m_V2.ipynb          # earlier snapshot (Triton attention added)
+├── ced_csa2_moe_300m_a15m_v1.ipynb          # original snapshot (baseline)
+├── tools/
+│   └── sync_notebook.py                     # copies src/*.py into V3 %%writefile cells
+└── src/                                     # authoritative Python sources (mirrored into V3)
+    ├── config_csa2.py                       # ALL settings + HF credentials (edit this cell)
+    ├── memory_regulator.py                  # computes safe batch from VRAM & KV cache bytes
+    ├── sparse_attn_triton.py                # custom fused Triton fwd+bwd sparse attention
+    ├── moe_grouped_gemm.py                  # DeepSpeed-style Triton grouped GEMM for experts
+    ├── fused_ce.py                          # chunked linear cross-entropy (opt-in/disabled on T4)
+    ├── fused_ops.py                         # fused Triton RMSNorm fwd+bwd
+    ├── csa2_layers.py                       # MLA, INT8KVCache, indexer, MoEBlock, RoPE/YaRN
+    ├── moe_model.py                         # CSAMoEConfig / CSAMoEForCausalLM (tied weights, Medusa)
+    ├── opt_verify.py                        # startup GPU correctness + timing checks & fallbacks
+    ├── pretrain_moe.py                      # DDP pretraining + safetensors push
+    ├── sft_moe.py                           # DDP SFT + speculative sanity generation + push
+    └── spec_decode.py                       # Medusa draft + single-pass verification
+```
+
+## Credentials: where to change them (applies to all notebook versions)
+
+There are **two separate places to keep in mind**:
+
+1. **Inside the notebook you are running** — edit the `%%writefile config_csa2.py` cell
+   (cell 1 in **each** of V1, V2, and V3). Both the **pretrain launch cell** and the
+   **SFT launch cell** in that notebook import `USERNAME`, `HF_TOKEN`, `TOKENIZER_REPO`,
+   `PRETRAIN_REPO`, and `SFT_REPO` from this single cell, so you only edit it once
+   per notebook run.
+2. **Across notebook versions** — `V1`, `V2`, and `V3` each contain their **own copy**
+   of the `config_csa2.py` cell. Settings do **not** carry over between notebooks,
+   so if you switch from V3 to V2 or V1, set both placeholders again in that
+   notebook's config cell.
+
+Replace the two placeholders (no real credentials are stored in this repo):
+
+```python
+USERNAME = "YOUR_HF_USERNAME"   # your HF handle, e.g. "alice"
+HF_TOKEN = "YOUR_HF_TOKEN"      # write-enabled token from https://huggingface.co/settings/tokens
+TOKENIZER_REPO = f"{USERNAME}/minimind-3-english-vocab"  # or "michaelowusuntim6/minimind-3-english-vocab"
+PRETRAIN_REPO = f"{USERNAME}/slm-250m-moe-csa2-base"
+SFT_REPO = f"{USERNAME}/slm-250m-moe-csa2-instruct"
+```
+
+`HF_TOKEN` is used by both phases for `login()`, `HfApi(...)` and saving/pushing
+`model.safetensors` + tokenizer to your HF repos; `USERNAME` derives all repo paths.
 
 ## Quick start
 
 1. Open `ced_csa2_moe_300m_a15m_V3.ipynb` on a Kaggle 2×T4 notebook with internet enabled.
-2. **Set your Hugging Face credentials in the first code cell (`config_csa2.py`) of the V3 notebook** (replace the two placeholders — no real token is stored in this repo):
-   ```python
-   USERNAME = "YOUR_HF_USERNAME"   # your HF handle, e.g. "alice"
-   HF_TOKEN = "YOUR_HF_TOKEN"      # write-enabled token from https://huggingface.co/settings/tokens
-   TOKENIZER_REPO = f"{USERNAME}/minimind-3-english-vocab"  # or "michaelowusuntim6/minimind-3-english-vocab"
-   PRETRAIN_REPO = f"{USERNAME}/slm-250m-moe-csa2-base"
-   SFT_REPO = f"{USERNAME}/slm-250m-moe-csa2-instruct"
-   ```
-   `USERNAME` and `HF_TOKEN` are used by `pretrain_moe.py` / `sft_moe.py` to `login()`,
-   save `model.safetensors` + tokenizer, and push to your HF repos.
+2. Set `USERNAME` and `HF_TOKEN` in the `config_csa2.py` cell of the V3 notebook — see **Credentials: where to change them** above (the same applies to V1/V2 if you run those versions).
 3. Run all cells top-to-bottom:
    - pretraining (`MAX_STEPS=20000`, ~491M tokens) saves `model.safetensors` + tokenizer to HF
    - SFT (`SFT_MAX_EXAMPLES=20000`, `SFT_MAX_STEPS=1000`) loads via `from_pretrained`,
